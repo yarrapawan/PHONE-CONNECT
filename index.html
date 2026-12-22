@@ -3,7 +3,8 @@
 <h1>LinkConnect</h1><p id="status"></p><p id="code"></p>
 <button id="again" hidden onclick="location.reload()">New session</button>
 <button id="create">Generate connection link</button>
-<div id="linkbox" hidden><p id="link" style="word-break:break-all"></p><button id="copylink">Copy link</button><button id="sharelink">Share link</button></div>
+<div id="enter" hidden><input id="incode" placeholder="Enter 6-char code" maxlength="8" style="padding:10px;font:inherit;text-transform:uppercase;width:180px"><button id="go">Connect</button></div>
+<div id="linkbox" hidden><p id="short" style="font:24px monospace;letter-spacing:4px"></p><p id="link" style="word-break:break-all"></p><button id="copylink">Copy link</button><button id="sharelink">Share link</button></div>
 <button id="join" hidden>Allow connection</button>
 <div id="ask" hidden><button id="approve">Codes match, approve</button><button id="reject">Reject</button></div>
 <div id="session" hidden>
@@ -15,17 +16,20 @@
 </div>
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
-const BROKER = {};
+const BROKER = { pingInterval: 5000, config: { iceServers: [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }] } };
+const CHARS = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const makeCode = () => [...crypto.getRandomValues(new Uint8Array(6))].map((b) => CHARS[b & 31]).join("");
 const $ = (id) => document.getElementById(id), say = (t) => ($("status").textContent = t);
 const show = (id, on = true) => ($(id).hidden = !on);
-const MAX = 100 * 1024 * 1024, target = location.hash.slice(1), host = !target;
-let peer, conn, call, stream, approved = false, incoming, cancelled = false, sending = false, expiry;
+const MAX = 100 * 1024 * 1024, rawTarget = location.hash.slice(1).trim();
+const target = rawTarget ? (rawTarget.startsWith("lc-") ? rawTarget : "lc-" + rawTarget.toUpperCase()) : "", host = !target;
+let peer, conn, call, stream, approved = false, incoming, cancelled = false, sending = false, expiry, retries = 0;
 
 function end(msg = "Session ended. Generate a new link to reconnect.") {
   clearTimeout(expiry); approved = false; cancelled = true;
   stream?.getTracks().forEach((t) => t.stop()); $("video").srcObject = null;
   peer?.destroy();
-  ["linkbox", "join", "ask", "session"].forEach((i) => show(i, false));
+  ["linkbox", "enter", "join", "ask", "session"].forEach((i) => show(i, false));
   $("code").textContent = ""; show("again", host); say(msg);
 }
 function connected() {
@@ -67,20 +71,49 @@ function wire(c) {
     }
   });
 }
+function reconnect() {
+  if (!peer || peer.destroyed || retries >= 5) return false;
+  retries++; say("Reconnecting…");
+  setTimeout(() => { if (peer && !peer.destroyed && peer.disconnected) peer.reconnect(); }, 1000 * retries);
+  return true;
+}
 function start(id) {
+  retries = 0;
   peer = id ? new Peer(id, BROKER) : new Peer(BROKER);
-  peer.on("error", (e) => (e.type === "peer-unavailable" ? end("This link has expired.") : say("Error: " + e.type)));
-  return new Promise((r) => peer.on("open", r));
+  return new Promise((res, rej) => {
+    let opened = false;
+    peer.on("open", () => {
+      if (opened && retries > 0) say(approved ? "Connected" : host && !$("linkbox").hidden ? "Link valid for 5 minutes" : "Ready");
+      opened = true; retries = 0; res();
+    });
+    peer.on("disconnected", () => reconnect());
+    peer.on("error", (e) => {
+      if (e.type === "peer-unavailable") return end("This link has expired.");
+      if (e.type === "unavailable-id" && !opened) { peer.destroy(); return rej(e); }
+      if (e.type === "network" && reconnect()) return;
+      say("Error: " + e.type);
+    });
+  });
 }
 
-$("create").hidden = !host; $("join").hidden = host;
+$("create").hidden = !host; $("enter").hidden = !host || !!window.Native; $("join").hidden = host;
 if (!host) say("A phone wants to connect. Continue only if you created this link.");
 
+$("go").onclick = () => {
+  const c = $("incode").value.trim().toUpperCase();
+  if (c) location.hash = "#" + c;
+};
+$("incode").onkeydown = (e) => { if (e.key === "Enter") $("go").click(); };
+
 $("create").onclick = async () => {
-  show("create", false); say("Creating link…");
-  const id = "lc-" + [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
-  await start(id);
-  $("link").textContent = (window.Native ? Native.laptopUrl() : location.origin + location.pathname) + "#" + id; show("linkbox"); say("Link valid for 5 minutes");
+  show("create", false); show("enter", false); say("Creating link…");
+  let code;
+  for (let i = 0; i < 3; i++) {
+    code = makeCode();
+    try { await start("lc-" + code); break; } catch (e) { if (i === 2) return say("Could not create link"); }
+  }
+  $("short").textContent = "Code: " + code;
+  $("link").textContent = (window.Native ? Native.laptopUrl() : location.origin + location.pathname) + "#" + code; show("linkbox"); say("Link valid for 5 minutes");
   expiry = setTimeout(() => end("Link expired. Reload to create another."), 300000);
   peer.on("connection", (c) => (conn ? c.on("open", () => c.close()) : wire(c)));
   peer.on("call", (c) => {
