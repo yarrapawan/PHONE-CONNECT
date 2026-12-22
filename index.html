@@ -1,0 +1,127 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LinkConnect</title>
+<style>:root{color-scheme:light dark}body{font:16px system-ui;max-width:640px;margin:auto;padding:16px;text-align:center}button{padding:12px 16px;margin:4px;font:inherit}textarea{width:100%;box-sizing:border-box}video{width:100%}#code{font:32px monospace;letter-spacing:6px}[hidden]{display:none}</style></head><body>
+<h1>LinkConnect</h1><p id="status"></p><p id="code"></p>
+<button id="again" hidden onclick="location.reload()">New session</button>
+<button id="create">Generate connection link</button>
+<div id="linkbox" hidden><p id="link" style="word-break:break-all"></p><button id="copylink">Copy link</button><button id="sharelink">Share link</button></div>
+<button id="join" hidden>Allow connection</button>
+<div id="ask" hidden><button id="approve">Codes match, approve</button><button id="reject">Reject</button></div>
+<div id="session" hidden>
+  <div id="screen" hidden><button id="share">Share screen</button><button id="stop">Stop sharing</button></div>
+  <video id="video" autoplay playsinline muted controls hidden></video>
+  <h3>Text</h3><textarea id="text" rows="3"></textarea><button id="paste">Paste</button><button id="copy">Copy</button><button id="send">Send text</button>
+  <h3>Files (up to 100 MB)</h3><input type="file" id="file"><button id="cancel">Cancel transfer</button><p id="progress"></p><div id="files"></div>
+  <button id="end">Disconnect</button>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const BROKER = {};
+const $ = (id) => document.getElementById(id), say = (t) => ($("status").textContent = t);
+const show = (id, on = true) => ($(id).hidden = !on);
+const MAX = 100 * 1024 * 1024, target = location.hash.slice(1), host = !target;
+let peer, conn, call, stream, approved = false, incoming, cancelled = false, sending = false, expiry;
+
+function end(msg = "Session ended. Generate a new link to reconnect.") {
+  clearTimeout(expiry); approved = false; cancelled = true;
+  stream?.getTracks().forEach((t) => t.stop()); $("video").srcObject = null;
+  peer?.destroy();
+  ["linkbox", "join", "ask", "session"].forEach((i) => show(i, false));
+  $("code").textContent = ""; show("again", host); say(msg);
+}
+function connected() {
+  approved = true; clearTimeout(expiry);
+  ["linkbox", "ask"].forEach((i) => show(i, false)); show("session"); show("screen", !host);
+  $("code").textContent = ""; say("Connected");
+}
+const copyText = async (t) => (window.Native ? Native.copy(t) : navigator.clipboard.writeText(t));
+async function save(blob, name) {
+  if (!Native.saveStart(name)) return say("Could not save");
+  for (let i = 0; i < blob.size; i += 262144) {
+    const url = await new Promise((res) => { const f = new FileReader(); f.onload = () => res(f.result); f.readAsDataURL(blob.slice(i, i + 262144)); });
+    if (!Native.saveChunk(url.split(",")[1])) return say("Could not save");
+  }
+  Native.saveEnd(); say("Saved to Downloads");
+}
+function wire(c) {
+  conn = c;
+  c.on("close", () => end()); c.on("error", () => end("Connection error."));
+  c.on("data", (m) => {
+    if (host && !approved) {
+      if (m.t === "hello") { $("code").textContent = String(m.code).slice(0, 6); show("ask"); say("Approve only if the laptop shows this code"); }
+      return;
+    }
+    if (!host && !approved) { if (m.t === "ok") connected(); return; }
+    if (m.t === "text") { $("text").value = String(m.text); say("Text received"); }
+    if (m.t === "meta" && m.size <= MAX) incoming = { name: String(m.name), size: m.size, got: 0, parts: [] };
+    if (m.t === "cancel") { incoming = null; $("progress").textContent = "Sender cancelled"; }
+    if (m.t === "chunk" && incoming) {
+      incoming.parts.push(m.data); incoming.got += m.data.byteLength;
+      $("progress").textContent = `Receiving ${Math.floor((incoming.got / (incoming.size || 1)) * 100)}%`;
+      if (incoming.got > incoming.size) incoming = null;
+    }
+    if (m.t === "done" && incoming?.got === incoming?.size && incoming) {
+      const a = document.createElement("a");
+      const blob = new Blob(incoming.parts), name = incoming.name; a.href = URL.createObjectURL(blob);
+      if (window.Native) a.onclick = (e) => { e.preventDefault(); save(blob, name); }; a.download = incoming.name; a.textContent = "Download " + incoming.name;
+      $("files").append(a, document.createElement("br")); $("progress").textContent = "Received"; incoming = null;
+    }
+  });
+}
+function start(id) {
+  peer = id ? new Peer(id, BROKER) : new Peer(BROKER);
+  peer.on("error", (e) => (e.type === "peer-unavailable" ? end("This link has expired.") : say("Error: " + e.type)));
+  return new Promise((r) => peer.on("open", r));
+}
+
+$("create").hidden = !host; $("join").hidden = host;
+if (!host) say("A phone wants to connect. Continue only if you created this link.");
+
+$("create").onclick = async () => {
+  show("create", false); say("Creating link…");
+  const id = "lc-" + [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  await start(id);
+  $("link").textContent = (window.Native ? Native.laptopUrl() : location.origin + location.pathname) + "#" + id; show("linkbox"); say("Link valid for 5 minutes");
+  expiry = setTimeout(() => end("Link expired. Reload to create another."), 300000);
+  peer.on("connection", (c) => (conn ? c.on("open", () => c.close()) : wire(c)));
+  peer.on("call", (c) => {
+    if (!approved || c.peer !== conn.peer) return c.close();
+    call = c; c.answer(); c.on("stream", (s) => { $("video").srcObject = s; show("video"); });
+  });
+};
+$("join").onclick = async () => {
+  show("join", false); say("Connecting…"); await start();
+  const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1e6).padStart(6, "0");
+  wire(peer.connect(target, { reliable: true }));
+  conn.on("open", () => { conn.send({ t: "hello", code }); $("code").textContent = code; say("Approve on your phone if it shows this code"); });
+};
+$("approve").onclick = () => { conn.send({ t: "ok" }); connected(); };
+$("reject").onclick = $("end").onclick = () => { conn?.close(); end(); };
+$("copylink").onclick = () => copyText($("link").textContent);
+$("sharelink").onclick = () => (window.Native ? Native.share($("link").textContent) : navigator.share ? navigator.share({ url: $("link").textContent }).catch(() => {}) : say("Use Copy link"));
+function stop() { stream?.getTracks().forEach((t) => t.stop()); call?.close(); stream = null; say("Sharing stopped"); }
+$("share").onclick = async () => {
+  try { const s = await navigator.mediaDevices.getDisplayMedia({ video: true }); stop(); stream = s; }
+  catch { return say("Screen sharing not allowed"); }
+  call = peer.call(conn.peer, stream); stream.getVideoTracks()[0].onended = stop; say("Sharing screen");
+};
+$("stop").onclick = stop;
+$("paste").onclick = async () => { try { $("text").value = window.Native ? Native.paste() : await navigator.clipboard.readText(); } catch { say("Clipboard permission denied"); } };
+$("copy").onclick = () => copyText($("text").value).then(() => say("Copied"), () => say("Copy failed"));
+$("send").onclick = () => { conn.send({ t: "text", text: $("text").value }); say("Text sent"); };
+$("cancel").onclick = () => (cancelled = true);
+$("file").onchange = async () => {
+  const f = $("file").files[0];
+  if (!f || sending) return;
+  if (f.size > MAX) return say("File too large");
+  sending = true; cancelled = false; conn.send({ t: "meta", name: f.name, size: f.size });
+  for (let i = 0; i < f.size && !cancelled; i += 16384) {
+    while (conn.dataChannel?.bufferedAmount > 1e6 && !cancelled) await new Promise((r) => setTimeout(r, 30));
+    const data = await f.slice(i, i + 16384).arrayBuffer();
+    if (!cancelled) conn.send({ t: "chunk", data });
+    $("progress").textContent = `Sending ${Math.floor((Math.min(i + 16384, f.size) / f.size) * 100)}%`;
+  }
+  if (approved) conn.send({ t: cancelled ? "cancel" : "done" });
+  $("progress").textContent = cancelled ? "Cancelled" : "Sent"; sending = false; $("file").value = "";
+};
+addEventListener("hashchange", () => location.reload());
+</script></body></html>
