@@ -26,7 +26,7 @@ const target = rawTarget ? (rawTarget.startsWith("lc-") ? rawTarget : "lc-" + ra
 let peer, conn, call, stream, approved = false, incoming, cancelled = false, sending = false, expiry, retries = 0;
 
 function end(msg = "Session ended. Generate a new link to reconnect.") {
-  clearTimeout(expiry); approved = false; cancelled = true;
+  clearTimeout(expiry); approved = false; cancelled = true; conn = null;
   stream?.getTracks().forEach((t) => t.stop()); $("video").srcObject = null;
   peer?.destroy();
   ["linkbox", "enter", "join", "ask", "session"].forEach((i) => show(i, false));
@@ -115,7 +115,10 @@ $("create").onclick = async () => {
   $("short").textContent = "Code: " + code;
   $("link").textContent = (window.Native ? Native.laptopUrl() : location.origin + location.pathname) + "#" + code; show("linkbox"); say("Link valid for 5 minutes");
   expiry = setTimeout(() => end("Link expired. Reload to create another."), 300000);
-  peer.on("connection", (c) => (conn ? c.on("open", () => c.close()) : wire(c)));
+  peer.on("connection", (c) => {
+    if (conn) return c.on("open", () => c.close());
+    say("Incoming connection…"); wire(c);
+  });
   peer.on("call", (c) => {
     if (!approved || c.peer !== conn.peer) return c.close();
     call = c; c.answer(); c.on("stream", (s) => { $("video").srcObject = s; show("video"); });
@@ -125,7 +128,8 @@ $("join").onclick = async () => {
   show("join", false); say("Connecting…"); await start();
   const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1e6).padStart(6, "0");
   wire(peer.connect(target, { reliable: true }));
-  conn.on("open", () => { conn.send({ t: "hello", code }); $("code").textContent = code; say("Approve on your phone if it shows this code"); });
+  const t = setTimeout(() => { if (!approved) { conn?.close(); show("join"); say("Timed out. Put phone & laptop on same Wi-Fi/hotspot and retry."); } }, 15000);
+  conn.on("open", () => { clearTimeout(t); conn.send({ t: "hello", code }); $("code").textContent = code; say("Approve on your phone if it shows this code"); });
 };
 $("approve").onclick = () => { conn.send({ t: "ok" }); connected(); };
 $("reject").onclick = $("end").onclick = () => { conn?.close(); end(); };
